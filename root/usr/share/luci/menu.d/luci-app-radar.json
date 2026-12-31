@@ -1,0 +1,13 @@
+{
+	"admin/network/radar": {
+		"title": "Wi-Fi Radar",
+		"order": 60,
+		"action": { "type": "firstchild" },
+		"depends": { "acl": [ "luci-app-radar" ] }
+	},
+	"admin/network/radar/radar": {
+		"title": "Radar",
+		"order": 1,
+		"action": { "type": "view", "path": "radar/radar" }
+	}
+}

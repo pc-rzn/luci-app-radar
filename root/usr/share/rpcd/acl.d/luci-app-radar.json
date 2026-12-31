@@ -1,0 +1,15 @@
+{
+	"luci-app-radar": {
+		"description": "Grant access to Wi-Fi radar",
+		"read": {
+			"ubus": {
+				"luci.radar": [ "scan", "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.radar": [ "apply" ]
+			}
+		}
+	}
+}

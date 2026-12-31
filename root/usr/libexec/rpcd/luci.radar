@@ -1,0 +1,87 @@
+#!/bin/sh
+# rpcd plugin: luci.radar
+# Methods: scan, status, apply
+
+MARK='# radar-job'
+AUTOCH=/usr/bin/auto-channel
+
+write_cron() {
+	local enabled="$1" interval="$2"
+	local CRONF=/etc/crontabs/root
+	if [ -f "$CRONF" ]; then
+		grep -v "$MARK" "$CRONF" > /tmp/.cron.tmp
+	else
+		: > /tmp/.cron.tmp
+	fi
+	if [ "$enabled" = "1" ]; then
+		echo "*/${interval:-30} * * * * $AUTOCH >/dev/null 2>&1 $MARK" >> /tmp/.cron.tmp
+	fi
+	mv /tmp/.cron.tmp "$CRONF"
+	/etc/init.d/cron restart 2>/dev/null
+}
+
+do_scan() {
+	/usr/bin/auto-channel scan
+}
+
+do_status() {
+	local RADIOS CRON_ON JSON_R
+	printf '{"enabled":"%s","interval":"%s","iterations":"%s","signal_min":"%s","allow_dfs":"%s","cron_on":"%s","radios":[' \
+		"$(uci -q get radar.main.enabled    || echo 1)" \
+		"$(uci -q get radar.main.interval   || echo 30)" \
+		"$(uci -q get radar.main.iterations || echo 3)" \
+		"$(uci -q get radar.main.signal_min || echo -60)" \
+		"$(uci -q get radar.main.allow_dfs  || echo 0)" \
+		"$(grep -q "$MARK" /etc/crontabs/root 2>/dev/null && echo 1 || echo 0)"
+
+	RADIOS=$(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p')
+	JSON_R=""
+	for R in $RADIOS; do
+		CH=$(uci -q get wireless.$R.channel)
+		BAND=$(uci -q get wireless.$R.band)
+		[ -z "$BAND" ] && BAND=$(uci -q get wireless.$R.hwmode)
+		case "$BAND" in
+			2g|2*|11g)  LABEL="2.4 GHz";;
+			5g|5*|11a)  LABEL="5 GHz";;
+			6g)         LABEL="6 GHz";;
+			*)          LABEL="";;
+		esac
+		IFACE=$(ubus call network.wireless status 2>/dev/null | jsonfilter -q -e "@.$R.interfaces[0].ifname")
+		JSON_R="$JSON_R{\"radio\":\"$R\",\"channel\":\"$CH\",\"band\":\"$LABEL\",\"ifname\":\"$IFACE\"},"
+	done
+	echo "${JSON_R%,}]}"
+}
+
+do_apply() {
+	local INPUT INTERVAL ITER SIG DFS ENABLED
+	INPUT=$(cat)
+	INTERVAL=$(printf '%s' "$INPUT" | jsonfilter -q -e '@.config.interval')
+	ITER=$(printf '%s'    "$INPUT" | jsonfilter -q -e '@.config.iterations')
+	SIG=$(printf '%s'     "$INPUT" | jsonfilter -q -e '@.config.signal_min')
+	DFS=$(printf '%s'     "$INPUT" | jsonfilter -q -e '@.config.allow_dfs')
+	ENABLED=$(printf '%s' "$INPUT" | jsonfilter -q -e '@.config.enabled')
+
+	uci -q set radar.main=main
+	[ -n "$ENABLED" ]  && uci set radar.main.enabled="$ENABLED"
+	[ -n "$INTERVAL" ] && uci set radar.main.interval="$INTERVAL"
+	[ -n "$ITER" ]     && uci set radar.main.iterations="$ITER"
+	[ -n "$SIG" ]      && uci set radar.main.signal_min="$SIG"
+	[ -n "$DFS" ]      && uci set radar.main.allow_dfs="$DFS"
+	uci commit radar
+
+	write_cron "$(uci -q get radar.main.enabled)" "$(uci -q get radar.main.interval)"
+	echo '{"ok":true}'
+}
+
+case "$1" in
+	list)
+		echo '{ "scan": {}, "status": {}, "apply": { "config": "uci" } }'
+	;;
+	call)
+		case "$2" in
+			scan)   do_scan;;
+			status) do_status;;
+			apply)  do_apply;;
+		esac
+	;;
+esac

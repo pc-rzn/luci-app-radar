@@ -1,0 +1,264 @@
+#!/bin/sh
+# Wi-Fi auto channel selector, rewritten from the PoweredLocal original.
+# For every radio it scans nearby networks and switches it to the least
+# busy channel allowed by the current regulatory domain (taken from
+# `iw phy`, so the same script is correct in US, RU, CN, EU, JP...).
+#
+# Usage:
+#   auto-channel            process all radios
+#   auto-channel 1          process radio1
+#   auto-channel radio1     same
+#
+# Environment overrides:
+#   ITERATIONS=3      scans per radio (default 3)
+#   TEST_INTERVAL=5   pause between scans, seconds (default 5)
+#   SIGNAL_MIN=-60    ignore networks weaker than this dBm
+#   ALLOW_DFS=1       include DFS channels 52+ (60 s CAC wait, radar)
+#   DEBUG=1           verbose output
+
+ALLOW_DFS=${ALLOW_DFS:-0}
+DEBUG=${DEBUG:-0}
+ITERATIONS=${ITERATIONS:-3}
+TEST_INTERVAL=${TEST_INTERVAL:-5}
+SIGNAL_MIN=${SIGNAL_MIN:--60}
+
+debug() {
+    [ "$DEBUG" = "1" ] && echo "$*"
+}
+
+# freq (MHz) -> channel number
+freq_to_channel() {
+    if [ "$1" -lt 3000 ]; then
+        echo $(( ($1 - 2407) / 5 ))
+    elif [ "$1" -lt 5925 ]; then
+        echo $(( ($1 - 5000) / 5 ))
+    else
+        echo $(( ($1 - 5955) / 5 + 1 ))
+    fi
+}
+
+# All usable channels of a phy, as "freq:channel" pairs.
+# DFS/passive/disabled channels are excluded unless ALLOW_DFS=1.
+phy_candidates() {
+    iw phy "$1" channels 2>/dev/null | awk -v dfs_ok="$ALLOW_DFS" '
+        /^[[:space:]]*\*/ {
+            if ($0 ~ /disabled/) next;
+            freq = $2;
+            sub(/\..*/, "", freq);
+            ch = $0;
+            sub(/.*\[/, "", ch);
+            sub(/\].*/, "", ch);
+            passive = ($0 ~ /passive scanning/ || $0 ~ /radar detection/);
+            if (passive && dfs_ok != 1) next;
+            printf "%s:%s ", freq, ch;
+        }'
+}
+
+# Ifname of a radio, via ubus (netifd) with an `iw dev` fallback.
+radio_iface() {
+    local IF
+    IF=$(ubus call network.wireless status 2>/dev/null |
+        jsonfilter -e "@.$1.interfaces[0].ifname" 2>/dev/null)
+    if [ -z "$IF" ]; then
+        local IDX=${1#radio}
+        IF=$(iw dev 2>/dev/null | awk -v idx="$IDX" '
+            /^phy#/ { cur = substr($1, 5) }
+            cur == idx && /Interface/ { print $2; exit }')
+    fi
+    echo "$IF"
+}
+
+# Scan ITERATIONS times, count strong networks per candidate channel.
+# Prints the winning channel, or EMPTY if the scan saw no networks.
+scan_and_pick() {
+    local IFACE="$1" CANDS="$2"
+    {
+        local i=1
+        while [ "$i" -le "$ITERATIONS" ]; do
+            iw dev "$IFACE" scan 2>/dev/null
+            echo "ENDITER"
+            i=$((i + 1))
+            [ "$i" -le "$ITERATIONS" ] && sleep "$TEST_INTERVAL"
+        done
+    } | awk -v cands="$CANDS" -v min="$SIGNAL_MIN" -v dbg="$DEBUG" '
+        BEGIN {
+            n = split(cands, pairs, " ");
+            for (i = 1; i <= n; i++) {
+                split(pairs[i], p, ":");
+                freqs[i] = p[1]; chans[i] = p[2]; count[i] = 0;
+            }
+        }
+        /ENDITER/    { iters++; f = ""; next }
+        $1 == "BSS"  { sawbss = 1; next }
+        $1 == "freq:" { f = $2; next }
+        $1 == "signal:" {
+            if (f != "" && $2 > min)
+                for (i = 1; i <= n; i++)
+                    if (freqs[i] == f) count[i]++;
+            f = ""; next
+        }
+        END {
+            if (!sawbss) { print "EMPTY"; exit }
+            if (iters < 1) iters = 1;
+            for (i = 1; i <= n; i++) {
+                if (dbg == "1")
+                    printf "  channel %3d: %.1f networks\n", chans[i], count[i] / iters;
+                if (besti == 0 || count[i] < best) { best = count[i]; besti = i; }
+            }
+            print chans[besti];
+        }'
+}
+
+process_radio() {
+    local RADIO="$1" IFACE PHY CANDS WIN MAXFREQ KEEP PAIR CH
+    debug "=== $RADIO ==="
+
+    IFACE=$(radio_iface "$RADIO")
+    if [ -z "$IFACE" ]; then
+        echo "$RADIO: no interface found, skipping" >&2
+        return 1
+    fi
+    debug "interface: $IFACE"
+
+    PHY=$(iw dev "$IFACE" info 2>/dev/null | awk '/wiphy/{print $2}')
+    [ -n "$PHY" ] && PHY="phy$PHY"
+    debug "phy: $PHY"
+
+    ITYPE=$(iw dev "$IFACE" info 2>/dev/null | awk '/type/{print $2}')
+    if [ "$ITYPE" != "AP" ]; then
+        debug "$RADIO: interface is $ITYPE (not AP), skipping"
+        return 0
+    fi
+
+
+    CANDS=$(phy_candidates "$PHY")
+    if [ -z "$CANDS" ]; then
+        echo "$RADIO: iw phy reports no usable channels, skipping" >&2
+        return 1
+    fi
+
+    # 2.4 GHz: prefer the classic non-overlapping 1/6/11 when available
+    MAXFREQ=0
+    for PAIR in $CANDS; do
+        [ "${PAIR%%:*}" -gt "$MAXFREQ" ] && MAXFREQ=${PAIR%%:*}
+    done
+    if [ "$MAXFREQ" -lt 3000 ]; then
+        KEEP=""
+        for PAIR in $CANDS; do
+            case ${PAIR##*:} in 1|6|11) KEEP="$KEEP $PAIR";; esac
+        done
+        [ -n "$KEEP" ] && CANDS=$KEEP
+    fi
+    debug "candidates: $CANDS"
+
+    WIN=$(scan_and_pick "$IFACE" "$CANDS" | tail -n 1)
+    if [ "$WIN" = "EMPTY" ]; then
+        echo "$RADIO: scan returned nothing, skipping" >&2
+        return 1
+    fi
+
+    CURCH=$(uci -q get wireless.$RADIO.channel)
+    if [ "$CURCH" = "$WIN" ]; then
+        debug "already on channel $WIN, nothing to do"
+        return 0
+    fi
+
+    echo "$RADIO: switching channel $CURCH -> $WIN"
+    uci set wireless.$RADIO.channel="$WIN"
+    uci commit wireless
+    wifi reload "$RADIO" 2>/dev/null || wifi up "$RADIO"
+    logger -t auto-channel "$RADIO: channel $CURCH -> $WIN"
+}
+
+RADIOS=$(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p')
+
+
+do_scan() {
+    local R IF BAND CH RJSON="" FIRST=1
+    for R in $RADIOS; do
+        IF=$(radio_iface "$R")
+        [ -z "$IF" ] && continue
+        BAND=$(uci -q get wireless.$R.band)
+        CH=$(uci -q get wireless.$R.channel)
+        [ "$FIRST" = 0 ] && RJSON="$RJSON,"
+        RJSON="$RJSON{\"name\":\"$R\",\"band\":\"$BAND\",\"channel\":\"$CH\",\"iface\":\"$IF\"}"
+        FIRST=0
+    done
+    printf '{"radios":[%s],"networks":[' "$RJSON"
+    for R in $RADIOS; do
+        IF=$(radio_iface "$R")
+        [ -n "$IF" ] && iw dev "$IF" scan 2>/dev/null
+    done | awk '
+        BEGIN {
+            HI = ""; for (i = 128; i <= 255; i++) HI = HI sprintf("%c", i)
+            CTRL = ""; for (i = 1; i <= 31; i++) CTRL = CTRL sprintf("%c", i)
+        }
+        function byteval(c,    k) { return (k = index(HI, c)) ? k + 127 : -1 }
+        function uesc(n) { return "\\" "u" sprintf("%04x", n) }
+        function clean(s,    out, i, n, c, b, b2, b3, b4, ok) {
+            out = ""
+            n = length(s)
+            i = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                b = byteval(c)
+                if (b == -1) {
+                    if (c == "\\")      { out = out "\\\\"; i++; continue }
+                    if (c == "\"")      { out = out "\\\"";  i++; continue }
+                    if (index(CTRL, c)) { out = out uesc(index(CTRL, c)); i++; continue }
+                    out = out c; i++; continue
+                }
+                if (b >= 194 && b <= 223) {
+                    b2 = (i + 1 <= n) ? byteval(substr(s, i + 1, 1)) : -1
+                    if (b2 >= 128 && b2 <= 191) {
+                        out = out c substr(s, i + 1, 1); i += 2; continue
+                    }
+                } else if (b >= 224 && b <= 239) {
+                    b2 = (i + 1 <= n) ? byteval(substr(s, i + 1, 1)) : -1
+                    b3 = (i + 2 <= n) ? byteval(substr(s, i + 2, 1)) : -1
+                    ok = (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191)
+                    if (b == 224) ok = (b2 >= 160 && b2 <= 191 && b3 >= 128 && b3 <= 191)
+                    if (b == 237) ok = (b2 >= 128 && b2 <= 159 && b3 >= 128 && b3 <= 191)
+                    if (ok) { out = out substr(s, i, 3); i += 3; continue }
+                } else if (b >= 240 && b <= 244) {
+                    b2 = (i + 1 <= n) ? byteval(substr(s, i + 1, 1)) : -1
+                    b3 = (i + 2 <= n) ? byteval(substr(s, i + 2, 1)) : -1
+                    b4 = (i + 3 <= n) ? byteval(substr(s, i + 3, 1)) : -1
+                    ok = (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 && b4 >= 128 && b4 <= 191)
+                    if (b == 240) ok = (b2 >= 144 && b2 <= 191 && b3 >= 128 && b3 <= 191 && b4 >= 128 && b4 <= 191)
+                    if (b == 244) ok = (b2 >= 128 && b2 <= 143 && b3 >= 128 && b3 <= 191 && b4 >= 128 && b4 <= 191)
+                    if (ok) { out = out substr(s, i, 4); i += 4; continue }
+                }
+                out = out uesc(b)
+                i++
+            }
+            return out
+        }
+        function emit() {
+            if (bssid == "") return
+            ch = (freq < 3000) ? int((freq - 2407) / 5) : int((freq - 5000) / 5)
+            printf "%s{\"mac\":\"%s\",\"ssid\":\"%s\",\"signal\":%d,\"freq\":%d,\"channel\":%d}",
+                sep, bssid, clean(ssid), sig, freq, ch
+            sep = ","; bssid = ""
+        }
+        /^BSS /        { emit(); bssid = $2; sub(/\(.*/, "", bssid); ssid = ""; sig = 0; freq = 0 }
+        /signal:/      { sig = int($2) }
+        /freq:/        { freq = $2 }
+        /^[ \t]*SSID:/ { ssid = substr($0, index($0, ":") + 1)
+                         gsub(/^[ \t]+/, "", ssid); gsub(/[ \t]+$/, "", ssid) }
+        END            { emit() }
+    '
+    printf ']}\n'
+}
+
+if [ -n "$1" ]; then
+    case "$1" in
+        scan)   do_scan;;
+        radio*) process_radio "$1";;
+        *)      process_radio "radio$1";;
+    esac
+else
+    for R in $RADIOS; do
+        process_radio "$R"
+    done
+fi
