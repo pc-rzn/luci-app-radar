@@ -20,6 +20,36 @@
 
 ## Установка из релиза
 
+Пакет собран для OpenWrt 25.x (apk). Скачайте файл под архитектуру вашего
+роутера из раздела [Releases](https://github.com/pc-rzn/luci-app-radar/releases).
+
+| Архитектура пакета | Примеры устройств / таргетов | Файл |
+|---|---|---|
+| `x86_64` | PC, виртуалки (`x86/64`) | `luci-app-radar-*.apk` |
+| `aarch64_cortex-a53` | Xiaomi AX3000T, Redmi AX6 (`mediatek/filogic`, `ipq807x`) | `luci-app-radar-*.apk` |
+| `arm_cortex-a15_neon-vfpv4` | Netgear R7800 (`ipq806x`) | `luci-app-radar-*.apk` |
+| `armv8` / `aarch64_generic` | ARM-платы (`armsr/armv8`) | `luci-app-radar-*.apk` |
+| `mipsel_24kc` | MT7621, MT7620 (`ramips/mt7621`, `mt7620`) | `luci-app-radar-*.apk` |
+
+Архитектуру своего роутера можно узнать командой:
+
+```sh
+ubus call system board | grep system
+# или на устройстве: opkg print-architecture / apk — см. подпись пакета
+Затем:
+apk add --force-broken-world <URL-файла-под-вашу-архитектуру>
+/etc/init.d/rpcd restart
+ubus call luci.radar scan | head -c 300
+Проверить, какой файл подходит, проще всего по подписи пакета в списке релиза или по содержимому /etc/apk/arch на роутере:
+cat /etc/apk/arch
+
+```markdown
+- Собранные пакеты есть не для всех архитектур; если Вашего нет в списке
+  релиза — соберите из исходников (нативного кода в пакете нет, только
+  шелл и JS, так что обычно достаточно собраться без правок).
+
+## Пример
+
 Пакет собран под x86_64 (OpenWrt 25.12, apk). На втором роутере с той же
 архитектурой:
 
