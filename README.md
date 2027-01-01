@@ -25,7 +25,7 @@
 
 ```sh
 apk add --force-broken-world \
-  https://github.com/pc-rzn/luci-app-radar/releases/download/v0.1.0/luci-app-radar-0.261231.82930.apk
+  https://github.com/pc-rzn/luci-app-radar/releases/download/v1.0.0/luci-app-radar-0.261231.82930.apk
 /etc/init.d/rpcd restart
 ubus call luci.radar scan | head -c 300
 ```
@@ -74,3 +74,6 @@ ITERATIONS=5 DEBUG=1 auto-channel radio0
   (нативного кода в пакете нет, только шелл и JS).
 - DFS-каналы по умолчанию исключены: переключение на них требует CAC
   (до 60 секунд молчания эфира).
+
+![Демонстрация работы](assets/demo.gif)
+
