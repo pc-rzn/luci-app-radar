@@ -77,3 +77,7 @@ ITERATIONS=5 DEBUG=1 auto-channel radio0
 
 ![Демонстрация работы](assets/demo.gif)
 
+## Поддержать проект 💰
+Если luci-app-radar оказался полезен, поддержи разработку переводом:
+[![Donate with YooMoney](https://img.shields.io/badge/Donate-YooMoney-yellow)](https://yoomoney.ru/to/410014877313879)
+
